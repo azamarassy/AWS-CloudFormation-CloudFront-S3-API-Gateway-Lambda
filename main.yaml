@@ -1,0 +1,75 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Root stack for the application. This stack deploys the frontend and backend nested stacks.
+
+# パラメータ定義。スタック作成時に値を指定できる。Terraformの`variable.tf`に相当。
+Parameters:
+  DomainName:
+    Description: "The main domain name for the application."
+    Type: String
+    Default: "example.com"
+  Region:
+    Description: "The AWS region for the application."
+    Type: String
+    Default: "us-east-1"
+  BucketName:
+    Description: "The name of the S3 bucket for frontend assets."
+    Type: String
+    Default: "sample-bucket"
+  BackendTemplateURL:
+    Description: "The name of the S3 bucket for frontend assets."
+    Type: String
+    Default: "./backend.yaml"
+  FrontendTemplateURL:
+    Description: "The name of the S3 bucket for frontend assets."
+    Type: String
+    Default: "./frontend.yaml"        
+
+Resources:
+  # --- ネストされたスタックの定義 ---
+
+  # バックエンドスタック。backend.yamlをテンプレートとして使用。
+  BackendStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      # テンプレートファイルの場所。デプロイ時にはS3のURLに変換される必要がある。
+      TemplateURL: !Ref BackendTemplateURL
+      TimeoutInMinutes: 20
+
+  # フロントエンドスタック。frontend.yamlをテンプレートとして使用。
+  FrontendStack:
+    Type: AWS::CloudFormation::Stack
+    Properties: 
+      TemplateURL: !Ref FrontendTemplateURL
+      TimeoutInMinutes: 30
+      # 子スタック(frontend.yaml)に渡すパラメータ。
+      Parameters:
+        # このスタック(main.yaml)のパラメータを渡す。
+        DomainName: !Ref DomainName
+        BucketName: !Ref BucketName
+        Region: !Ref Region
+        # BackendStackのOutputsから値を取得して渡す。これがスタック間連携のキーとなる。
+        RestApiId: !GetAtt BackendStack.Outputs.RestApiId
+        ApiKeyValue: !GetAtt BackendStack.Outputs.ApiKey
+    # !GetAttで暗黙的な依存関係が作られるが、明示的に記述することで依存関係をより明確にする。
+    DependsOn:
+      - BackendStack
+
+# ルートスタックの出力。Terraformの`output.tf`に相当。
+Outputs:
+  # 子スタックの出力を、このルートスタックの出力として公開する。
+  ApiGatewayUrl:
+    Description: "The URL of the API Gateway Stage."
+    Value: !GetAtt BackendStack.Outputs.ApiGatewayUrl
+
+  LambdaFunctionArn:
+    Description: "The ARN of the Lambda function."
+    Value: !GetAtt BackendStack.Outputs.LambdaFunctionArn
+  
+  CloudFrontDistributionDomain:
+    Description: "The domain name of the CloudFront distribution."
+    Value: !GetAtt FrontendStack.Outputs.DistributionDomainName
+
+  ApiKeyValueOutput:
+    Description: "The API Gateway API Key value to use for authentication."
+    Value: !GetAtt BackendStack.Outputs.ApiKey

@@ -1,0 +1,231 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Frontend stack with CloudFront, S3, WAF, ACM, and Route 53.
+  IMPORTANT: This stack creates ACM and WAF resources that are used by CloudFront,
+  and therefore MUST be deployed in the us-east-1 region.
+
+# パラメータ定義。ルートスタック(main.yaml)から値が渡される。
+Parameters:
+  DomainName:
+    Type: String
+    Description: The main domain name for the application (e.g., example.com).
+  BucketName:
+    Type: String
+    Description: The name of the S3 bucket for the frontend assets.
+  RestApiId:
+    Type: String
+    Description: The ID of the backend API Gateway REST API.
+  ApiKeyValue:
+    Type: String
+    Description: The value of the API Key for the backend API.
+    NoEcho: true # パラメータの値をコンソールやログに表示しないようにする。
+  Region:
+    Type: String
+    Description: The region of the backend resources.
+
+Resources:
+  # 静的Webサイトホスティング用のS3バケット。Terraformの`aws_s3_bucket`に対応。
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref BucketName
+      # パブリックアクセスをすべてブロックする設定。`aws_s3_bucket_public_access_block`に対応。
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      # バケットの所有権を強制し、ACLを無効化する。
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+
+  # CloudFrontがS3にアクセスするためのOrigin Access Control (OAC)。Terraformの`aws_cloudfront_origin_access_control`に対応。
+  FrontendOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "oac-${FrontendBucket}"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always # 常にリクエストに署名する。
+        SigningProtocol: sigv4
+
+  # S3バケットポリシー。OACを利用してCloudFrontからのアクセスのみを許可。Terraformの`aws_s3_bucket_policy`に対応。
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: "cloudfront.amazonaws.com"
+            Action: "s3:GetObject"
+            Resource: !Sub "arn:aws:s3:::${FrontendBucket}/*"
+            # 当初ここにあったConditionは循環依存を引き起こすため削除。OACによりアクセスは保護されている。
+
+  # CloudFront用のWeb Application Firewall。Terraformの`aws_wafv2_web_acl`に対応。CloudFrontに紐づけるためus-east-1に作成する必要がある。
+  FrontendWAF:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: frontend-waf
+      Scope: CLOUDFRONT # 適用範囲をCloudFrontに指定。
+      Description: WAF for frontend distribution
+      # デフォルトアクション。どのルールにも一致しないリクエストは許可する。
+      DefaultAction:
+        Allow: {}
+      # ルール定義。
+      Rules:
+        - Name: AWSManagedRulesCommonRuleSetRule
+          Priority: 1
+          Statement:
+            # AWSが管理する一般的な攻撃(SQLi, XSSなど)を防ぐルールセット。
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+          OverrideAction:
+            None: {}
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: AWSManagedRulesCommonRuleSetRuleMetric
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: FrontendWebAcl
+
+  # ACM証明書。Terraformの`aws_acm_certificate`に対応。CloudFrontに紐づけるためus-east-1に作成する必要がある。
+  Certificate:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: !Ref DomainName
+      # 代替ドメイン名。ワイルドカード証明書。
+      SubjectAlternativeNames:
+        - !Sub "*.${DomainName}"
+      # DNS検証方式を指定。
+      ValidationMethod: DNS
+      Tags:
+        - Key: Name
+          Value: !Sub "Certificate for ${DomainName}"
+
+  # CloudFrontディストリビューション。Terraformの`aws_cloudfront_distribution`に対応。
+  S3Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        # CloudFrontに設定する代替ドメイン名(CNAME)。
+        Aliases:
+          - !Ref DomainName
+          - !Sub "www.${DomainName}"
+        DefaultRootObject: index.html
+        # オリジン設定。
+        Origins:
+          # S3バケットオリジン。
+          - Id: !Sub "S3-${BucketName}"
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            S3OriginConfig:
+              OriginAccessIdentity: "" # OACを使用するため、OAIは空にする。
+            OriginAccessControlId: !Ref FrontendOAC
+          # API Gatewayオリジン。
+          - Id: "api-gateway-origin"
+            DomainName: !Sub "${RestApiId}.execute-api.${Region}.amazonaws.com"
+            OriginPath: "/prod"
+            # カスタムオリジン設定。
+            CustomOriginConfig:
+              HTTPPort: 80
+              HTTPSPort: 443
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols:
+                - TLSv1.2
+              OriginReadTimeout: 60
+              OriginKeepaliveTimeout: 5
+            # オリジンへのリクエストにカスタムヘッダーを追加。Terraformの`custom_header`に対応。
+            OriginCustomHeaders:
+              - HeaderName: "X-API-Key"
+                HeaderValue: !Ref ApiKeyValue
+        # デフォルトのキャッシュビヘイビア。どのパスにも一致しない場合に適用。
+        DefaultCacheBehavior:
+          TargetOriginId: !Sub "S3-${BucketName}" # S3オリジンを向く。
+          AllowedMethods:
+            - GET
+            - HEAD
+          CachedMethods:
+            - GET
+            - HEAD
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          # AWS管理のキャッシュポリシー。キャッシュ効率を最適化。
+          CachePolicyId: "658327ea-f89d-4fab-a63d-7e88639e58f6" # Managed-CachingOptimized
+        # パスパターンに基づくキャッシュビヘイビア。
+        CacheBehaviors:
+          # `/data`パスへのリクエスト。
+          - PathPattern: "/data"
+            TargetOriginId: "api-gateway-origin" # API Gatewayオリジンを向く。
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: ["GET", "HEAD", "OPTIONS","POST", "PUT", "PATCH", "DELETE"]
+            CachedMethods: ["GET", "HEAD"]
+            Compress: true
+            # AWS管理のキャッシュポリシー。キャッシュを無効化。
+            CachePolicyId: "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" # Managed-CachingDisabled
+            # AWS管理のオリジンリクエストポリシー。ビューワーからのヘッダーをほぼ全て転送。
+            OriginRequestPolicyId: "b689b0a8-53d0-40ab-baf2-68738e2966ac" # Managed-AllViewerExceptHostHeader
+          # `/data/*`パスへのリクエスト。
+          - PathPattern: "/data/*"
+            TargetOriginId: "api-gateway-origin"
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: ["GET", "HEAD", "OPTIONS","POST", "PUT", "PATCH", "DELETE"]
+            CachedMethods: ["GET", "HEAD"]
+            Compress: true
+            CachePolicyId: "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" # Managed-CachingDisabled
+            OriginRequestPolicyId: "b689b0a8-53d0-40ab-baf2-68738e2966ac" # Managed-AllViewerExceptHostHeader
+        # 地理的制限。
+        Restrictions:
+          GeoRestriction:
+            RestrictionType: whitelist
+            Locations:
+              - JP
+        # ビューワー証明書設定。
+        ViewerCertificate:
+          AcmCertificateArn: !Ref Certificate
+          SslSupportMethod: sni-only
+          MinimumProtocolVersion: TLSv1.2_2021
+        # WAFをアタッチ。
+        WebACLId: !GetAtt FrontendWAF.Arn
+    # S3バケットポリシーが作成された後にこのリソースを作成する。
+    DependsOn:
+      - FrontendBucketPolicy
+
+  # Route 53のレコードセット。Terraformの`aws_route53_record`に相当するものをまとめている。
+  DnsRecords:
+    Type: AWS::Route53::RecordSetGroup
+    Properties:
+      HostedZoneName: !Sub "${DomainName}."
+      RecordSets:
+        # ドメインルートのAレコード(エイリアス)。
+        - Name: !Ref DomainName
+          Type: A
+          AliasTarget:
+            HostedZoneId: Z2FDTNDATAQYW2 # CloudFrontの固定ホストゾーンID。
+            DNSName: !GetAtt S3Distribution.DomainName
+            EvaluateTargetHealth: false
+        # wwwサブドメインのAレコード(エイリアス)。
+        - Name: !Sub "www.${DomainName}"
+          Type: A
+          AliasTarget:
+            HostedZoneId: Z2FDTNDATAQYW2 # CloudFrontの固定ホストゾーンID。
+            DNSName: !GetAtt S3Distribution.DomainName
+            EvaluateTargetHealth: false
+
+# スタックの出力。
+Outputs:
+  DistributionId:
+    Description: The ID of the CloudFront distribution.
+    Value: !Ref S3Distribution
+  DistributionDomainName:
+    Description: The domain name of the CloudFront distribution.
+    Value: !GetAtt S3Distribution.DomainName
+  BucketName:
+    Description: The name of the S3 bucket.
+    Value: !Ref FrontendBucket

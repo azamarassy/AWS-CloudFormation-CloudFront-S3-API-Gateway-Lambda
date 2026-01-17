@@ -1,0 +1,195 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Backend stack with API Gateway and Lambda for the application.
+
+Resources:
+  # Lambda関数がAWSサービスにアクセスするためのIAMロール。Terraformの`aws_iam_role`に対応。
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      # Terraformの`name`プロパティ。
+      RoleName: backend-lambda-role
+      # Lambdaサービスがこのロールを引き受ける(AssumeRole)ことを許可するポリシー。Terraformの`assume_role_policy`に対応。
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - lambda.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      # AWS管理ポリシーをアタッチ。CloudWatch Logsへの書き込み権限などを提供。`aws_iam_role_policy_attachment`に対応。
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+
+  # Lambda関数本体。Terraformの`aws_lambda_function`に対応。
+  BackendLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: backend-lambda
+      # Lambdaのハンドラー名。ファイル名.関数名。
+      Handler: backend.lambda_handler
+      # Lambda関数に割り当てるIAMロール。
+      Role: !GetAtt LambdaRole.Arn
+      Runtime: python3.9
+      Timeout: 30
+      # Lambdaのソースコード。Terraformの`data "archive_file"`に対応する処理で、ここではテンプレート内に直接コードを記述(インライン化)。
+      Code:
+        ZipFile: |
+          import json
+
+          def lambda_handler(event, context):
+              """
+              This is a placeholder Lambda function.
+              """
+              print(f"Received event: {json.dumps(event)}")
+              
+              return {
+                  'statusCode': 200,
+                  'headers': {
+                      'Content-Type': 'application/json'
+                  },
+                  'body': json.dumps({
+                      'message': 'Hello from Lambda!',
+                      'data': 'This is some sample data.'
+                  })
+              }
+      # 環境変数。Terraformの`environment`ブロックに対応。
+      Environment:
+        Variables:
+          LOG_LEVEL: INFO
+
+  # API GatewayのREST API。Terraformの`aws_api_gateway_rest_api`に対応。
+  Api:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: my-backend-api
+      Description: Backend REST API for the application
+      # エンドポイントタイプ。Terraformの`endpoint_configuration`ブロックに対応。
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+
+  # `/data`パスのリソース。Terraformの`aws_api_gateway_resource`に対応。
+  DataResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref Api
+      # 親リソースとしてAPIのルートを指定。
+      ParentId: !GetAtt Api.RootResourceId
+      PathPart: data
+
+  # `/data`リソースのGETメソッド。Terraformの`aws_api_gateway_method`に対応。
+  DataGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref Api
+      ResourceId: !Ref DataResource
+      HttpMethod: GET
+      # 認証なし。
+      AuthorizationType: NONE
+      # APIキーを必須にする。
+      ApiKeyRequired: true
+      # メソッドとLambda関数の統合設定。Terraformの`aws_api_gateway_integration`に対応する内容をここに記述。
+      Integration:
+        Type: AWS_PROXY # Lambdaプロキシ統合。
+        IntegrationHttpMethod: POST # Lambdaを呼び出す際のHTTPメソッドは常にPOST。
+        # 統合するLambda関数のURI。
+        Uri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BackendLambda.Arn}/invocations"
+
+  # API GatewayがLambda関数を呼び出すための権限。Terraformの`aws_lambda_permission`に対応。
+  ApiGatewayInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt BackendLambda.Arn
+      # 呼び出し元としてAPI Gatewayサービスを許可。
+      Principal: apigateway.amazonaws.com
+      # 呼び出しを許可するAPI GatewayのARN。
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/*/*/*"
+
+  # APIのデプロイ。Terraformの`aws_api_gateway_deployment`に対応。
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    # DataGetMethodが変更されると、このデプロイも再実行される。Terraformの`triggers`ブロックの役割を担う。
+    DependsOn:
+      - DataGetMethod
+    Properties:
+      RestApiId: !Ref Api
+      # Descriptionを変更することで、APIの変更がない場合でも強制的に再デプロイをトリガーするテクニック。
+      Description: !Sub "Deployment triggered at ${AWS::StackName}-${AWS::Region}-${Api}"
+
+  # APIのステージ。Terraformの`aws_api_gateway_stage`に対応。
+  ProdStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      StageName: prod
+      RestApiId: !Ref Api
+      # このステージで使用するデプロイID。
+      DeploymentId: !Ref ApiDeployment
+
+  # APIキー。Terraformの`aws_api_gateway_api_key`に対応。
+  ApiKey:
+    Type: AWS::ApiGateway::ApiKey
+    Properties:
+      Name: backend-api-key
+      Enabled: true
+
+  # 使用量プラン。Terraformの`aws_api_gateway_usage_plan`に対応。
+  UsagePlan:
+    Type: AWS::ApiGateway::UsagePlan
+    DependsOn: ProdStage
+    Properties:
+      UsagePlanName: prod-usage-plan
+      Description: Usage plan for production stage
+      # スロットリング設定。
+      Throttle:
+        RateLimit: 100
+        BurstLimit: 200
+      # プランを適用するAPIステージ。
+      ApiStages:
+        - ApiId: !Ref Api
+          Stage: !Ref ProdStage
+          Throttle:
+            "/data/GET":
+              RateLimit: 100
+              BurstLimit: 200
+
+  # APIキーと使用量プランを関連付ける。Terraformの`aws_api_gateway_usage_plan_key`に対応。
+  UsagePlanKey:
+    Type: AWS::ApiGateway::UsagePlanKey
+    Properties:
+      KeyId: !Ref ApiKey
+      KeyType: API_KEY
+      UsagePlanId: !Ref UsagePlan
+
+# スタックの出力を定義。Terraformの`output`に対応。
+Outputs:
+  # 他のスタックからAPI GatewayのIDを参照できるように出力。
+  RestApiId:
+    Description: The ID of the API Gateway REST API.
+    Value: !Ref Api
+
+  # APIキーの値を出力。
+  ApiKey:
+    Description: The API Gateway API Key value to use for authentication.
+    Value: !Ref ApiKey
+    # 他のスタックからインポートできるようにエクスポート。
+    Export:
+      Name: !Sub "${AWS::StackName}-ApiKey"
+
+  # APIのエンドポイントURLを出力。
+  ApiGatewayUrl:
+    Description: The URL of the API Gateway Stage.
+    Value: !Sub "https://${Api}.execute-api.${AWS::Region}.amazonaws.com/prod"
+
+  # Lambda関数のARNを出力。
+  LambdaFunctionArn:
+    Description: The ARN of the Lambda function.
+    Value: !GetAtt BackendLambda.Arn
+
+  # Lambda関数のCloudWatch Logsグループ名を出力。
+  LambdaLogGroup:
+    Description: The CloudWatch Logs group name for the Lambda function.
+    Value: !Sub "/aws/lambda/${BackendLambda}"
+
